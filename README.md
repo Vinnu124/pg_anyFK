@@ -135,6 +135,53 @@ it with two live sessions, in both directions.
 It is triggers rather than a real constraint, so nothing appears in `\d` or
 `pg_constraint`, and `ALTER TABLE ... DISABLE TRIGGER` switches it off.
 
+## Performance
+
+Postgres 18.6 on an M1 Mac, stock configuration, single connection, warm cache.
+10,000 parent rows and 5,000 child rows holding 5 elements each, so 25,000
+references either way. The array column has a GIN index and the junction table has a
+B-tree on its referencing column. Both designs hold the same data, and the database
+was rebuilt from scratch for every measured run.
+
+Writing all 5,000 child rows:
+
+| | |
+|---|---|
+| array, no constraint | 19 ms |
+| array + pg_anyfk | 1150 ms |
+| junction table + native foreign keys | 1970 ms |
+
+Deleting 1,000 unreferenced parent rows, so there is nothing to clean up and only
+the check is being timed:
+
+| | |
+|---|---|
+| no constraint | 2.5 ms |
+| array + pg_anyfk, GIN | 126 ms |
+| junction table + native foreign key, B-tree | 83 ms |
+
+Reads, per lookup, averaged over 2,000:
+
+| | array | junction |
+|---|---|---|
+| load one row's keys | 0.083 ms | 0.087 ms |
+| load one row joined to its parent rows | 0.190 ms | 0.348 ms |
+| find every row containing a given key | 0.106 ms | 0.089 ms |
+
+The result splits, and it is worth being clear about why. The array design writes
+5,000 rows where the junction writes 30,000 with two foreign key checks on each, so
+its win on writes is lower write volume rather than a faster check. On the check
+alone a native foreign key is about 1.5x quicker per parent delete, 0.083 ms against
+0.126 ms, because it is a C trigger with a cached plan while this is PL/pgSQL
+building a statement per row. Joining one row to its parents is about 1.8x faster
+with the array, and the reverse lookup is about 1.2x faster with the junction's
+B-tree than with GIN.
+
+These are small arrays on one machine, so treat them as a starting point rather than
+a general claim. The parent delete figure covers `restrict`, where the check stops at
+the first referencing row. Under `scrub` a delete rewrites every array holding the
+key, so its cost grows with how widely that key is used.
+
 ## Development
 
 ```sh
