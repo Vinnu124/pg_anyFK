@@ -86,6 +86,47 @@ $$;
 -- `restrict` refuses either while an array still contains the key. Covering UPDATE
 -- matters: changing tags.id from 4 to 5 would otherwise leave every array holding a
 -- 4 that no longer exists.
+
+-- The parent-side checks read the referencing table with this transaction's
+-- snapshot. Under REPEATABLE READ or SERIALIZABLE that snapshot is taken once and
+-- never refreshed, so it can predate a referencing row another transaction has
+-- already committed. The check then misses that row and allows the delete, leaving a
+-- dangling reference.
+--
+-- A native foreign key avoids this by re-running its check against a fresh snapshot
+-- (SPI_execute_snapshot with GetLatestSnapshot). PL/pgSQL cannot ask for a different
+-- snapshot. Warn rather than refuse: the delete still goes through, so nothing that
+-- works today breaks, but the gap is no longer silent, and silence was the problem.
+--
+-- Once per transaction, not once per row, or deleting a thousand parents would emit
+-- a thousand warnings. The marker is a transaction-local GUC, so it clears itself at
+-- commit or rollback with nothing to tidy up.
+--
+-- READ UNCOMMITTED is accepted because Postgres treats it as READ COMMITTED: every
+-- statement takes a fresh snapshot, which is what makes the check sound.
+CREATE FUNCTION anyfk._warn_unsound_isolation(p_conname name) RETURNS void
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    v_iso text := current_setting('transaction_isolation');
+BEGIN
+    IF v_iso NOT IN ('read committed', 'read uncommitted')
+       AND current_setting('anyfk.warned', true) IS DISTINCT FROM 'on'
+    THEN
+        RAISE WARNING
+            'anyfk cannot fully enforce constraint "%" under isolation level "%"',
+            p_conname, v_iso
+            USING DETAIL = 'The check reads the referencing table with this '
+                           'transaction''s snapshot, so it can miss a row another '
+                           'transaction has already committed and allow a dangling '
+                           'reference.',
+                  HINT   = 'Change the referenced key in a READ COMMITTED transaction.';
+        PERFORM set_config('anyfk.warned', 'on', true);
+    END IF;
+END
+$$;
+
 CREATE FUNCTION anyfk.check_parent_delete() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
@@ -113,6 +154,9 @@ BEGIN
             RETURN NEW;
         END IF;
     END IF;
+
+    -- Everything below reads the child table, so it wants a per-statement snapshot.
+    PERFORM anyfk._warn_unsound_isolation(c.conname);
 
     -- scrub: take the key out of every array holding it, then allow the delete.
     -- DELETE only. An UPDATE of the key falls through and raises below, because
@@ -178,6 +222,8 @@ BEGIN
     IF NOT FOUND THEN
         RETURN NULL;
     END IF;
+
+    PERFORM anyfk._warn_unsound_isolation(c.conname);
 
     EXECUTE format(
         'SELECT EXISTS (SELECT 1 FROM %s WHERE cardinality(%I) > 0)',
