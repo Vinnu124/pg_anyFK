@@ -143,21 +143,29 @@ references either way. The array column has a GIN index and the junction table h
 B-tree on its referencing column. Both designs hold the same data, and the database
 was rebuilt from scratch for every measured run.
 
-Writing all 5,000 child rows:
+Writing all 5,000 child rows in one statement:
 
 | | |
 |---|---|
 | array, no constraint | 19 ms |
-| array + pg_anyfk | 1150 ms |
-| junction table + native foreign keys | 1970 ms |
+| array + pg_anyfk | 711 ms |
+| junction table + native foreign keys | 1969 ms |
+
+Writing 1,000 of them one row at a time, which is the shape most applications have:
+
+| | |
+|---|---|
+| array, no constraint | 34 ms |
+| array + pg_anyfk | 180 ms |
+| junction table + native foreign keys | 439 ms |
 
 Deleting 1,000 unreferenced parent rows, so there is nothing to clean up and only
 the check is being timed:
 
 | | |
 |---|---|
-| no constraint | 2.5 ms |
-| array + pg_anyfk, GIN | 126 ms |
+| no constraint | 2.4 ms |
+| array + pg_anyfk, GIN | 129 ms |
 | junction table + native foreign key, B-tree | 83 ms |
 
 Reads, per lookup, averaged over 2,000:
@@ -168,14 +176,20 @@ Reads, per lookup, averaged over 2,000:
 | load one row joined to its parent rows | 0.190 ms | 0.348 ms |
 | find every row containing a given key | 0.106 ms | 0.089 ms |
 
-The result splits, and it is worth being clear about why. The array design writes
-5,000 rows where the junction writes 30,000 with two foreign key checks on each, so
-its win on writes is lower write volume rather than a faster check. On the check
-alone a native foreign key is about 1.5x quicker per parent delete, 0.083 ms against
-0.126 ms, because it is a C trigger with a cached plan while this is PL/pgSQL
-building a statement per row. Joining one row to its parents is about 1.8x faster
-with the array, and the reverse lookup is about 1.2x faster with the junction's
-B-tree than with GIN.
+The result splits, and it is worth being clear about why. On writes the array design
+is roughly 2.5x quicker either way, but that is write volume rather than a faster
+check: it stores 5,000 rows where the junction stores 30,000 and runs two foreign key
+checks on each.
+
+Parent deletes go the other way. There both designs do exactly one lookup, so nothing
+masks the per-check difference, and a native foreign key is about 1.6x quicker, 0.083
+ms against 0.129 ms. Part of that is the index, since a GIN containment lookup is
+dearer than a B-tree equality lookup, and the rest is the catalog lookup this does on
+every row to find the constraint, which a native foreign key keeps cached.
+
+Among the reads, joining one row to its parents is about 1.8x faster with the array,
+while the reverse lookup is about 1.2x faster with the junction's B-tree than with
+GIN.
 
 These are small arrays on one machine, so treat them as a starting point rather than
 a general claim. The parent delete figure covers `restrict`, where the check stops at
