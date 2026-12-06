@@ -43,23 +43,25 @@ BEGIN
         END IF;
     END IF;
 
-    -- Lock the referenced parent rows BEFORE checking they exist, exactly as a
-    -- native foreign key does. Without this a concurrent DELETE of the parent
-    -- commits alongside this INSERT and leaves a dangling reference behind, with no
-    -- error on either side. This single statement is the difference between a
-    -- working constraint and a decorative one.
-    EXECUTE format(
-        'SELECT 1 FROM %s WHERE %I = ANY (($1).%I) FOR KEY SHARE',
-        c.parent_rel, c.parent_column, c.child_column
-    ) USING NEW;
-
+    -- One statement locks each referenced parent row and checks it exists, which is
+    -- what a native foreign key does. The `FOR KEY SHARE` is load-bearing: without
+    -- it a concurrent DELETE of the parent commits alongside this INSERT and leaves
+    -- a dangling reference, with no error on either side.
+    --
+    -- The lock sits inside the NOT EXISTS rather than in a separate statement. A
+    -- locking clause stops the planner flattening the subquery into an anti-join, so
+    -- the plan keeps a LockRows node under SubPlan 1 and every parent row that is
+    -- found is locked as it is checked. Running it as one query instead of two saves
+    -- an SPI round trip on every row written.
+    --
     -- A NULL array, an empty array, and NULL elements all pass, which mirrors
     -- MATCH SIMPLE on a native foreign key.
     EXECUTE format($q$
         SELECT u.e::text
           FROM unnest(($1).%I) AS u(e)
          WHERE u.e IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM %s p WHERE p.%I = u.e)
+           AND NOT EXISTS (
+                 SELECT 1 FROM %s p WHERE p.%I = u.e FOR KEY SHARE)
          LIMIT 1
     $q$, c.child_column, c.parent_rel, c.parent_column)
        INTO v_missing USING NEW;
